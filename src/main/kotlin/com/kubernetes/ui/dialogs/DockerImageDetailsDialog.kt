@@ -15,7 +15,7 @@ class DockerImageDetailsDialog(
     project: Project,
     private val titleText: String,
     private val contentText: String
-) : DialogWrapper(project, true) {
+) : DialogWrapper(project, true, DialogWrapper.IdeModalityType.MODELESS) {
 
     init {
         title = titleText

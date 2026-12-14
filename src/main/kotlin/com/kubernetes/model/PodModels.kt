@@ -47,6 +47,14 @@ data class PodInfo(
     val ownerName: String = ""
 )
 
+data class PodLogFileTarget(
+    var profileId: String = "",
+    var namespace: String = "",
+    var workload: String = "",
+    var container: String = "",
+    var files: MutableList<String> = mutableListOf()
+)
+
 data class DeploymentInfo(
     val name: String,
     val namespace: String,

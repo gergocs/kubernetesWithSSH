@@ -118,4 +118,21 @@ class KubernetesSshSettingsTest {
         assertTrue(legacyState.profiles.size == 1)
         assertEquals(active.id, legacyState.activeProfileId)
     }
+
+    @Test
+    fun testPodLogFileTargetSaveFindAndRemove() {
+        val state = KubernetesSshSettingsState()
+
+        state.saveLogFileTarget("profile-1", "production", "payments", "api", listOf("/var/log/app.log"))
+
+        val saved = state.findLogFileTarget("profile-1", "production", "payments")
+        assertNotNull(saved)
+        assertEquals("api", saved?.container)
+        assertEquals(listOf("/var/log/app.log"), saved?.files)
+        assertEquals(null, state.findLogFileTarget("profile-2", "production", "payments"))
+
+        state.saveLogFileTarget("profile-1", "production", "payments", "", emptyList())
+
+        assertEquals(null, state.findLogFileTarget("profile-1", "production", "payments"))
+    }
 }

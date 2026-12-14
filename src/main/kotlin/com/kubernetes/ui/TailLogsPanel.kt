@@ -30,7 +30,6 @@ import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.JBUI
 import com.jcraft.jsch.ChannelExec
-import com.jcraft.jsch.Session
 import com.kubernetes.cache.KubernetesDataCache
 import com.kubernetes.model.PodInfo
 import com.kubernetes.model.ResourceType
@@ -44,6 +43,7 @@ import java.awt.Component
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Font
+import java.awt.Point
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.awt.event.MouseAdapter
@@ -66,11 +66,14 @@ import javax.swing.JLabel
 import javax.swing.JMenuItem
 import javax.swing.JPanel
 import javax.swing.JPopupMenu
+import javax.swing.JScrollBar
 import javax.swing.JScrollPane
 import javax.swing.JToggleButton
+import javax.swing.JTextArea
 import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.event.DocumentEvent
+import javax.swing.text.DefaultCaret
 import javax.swing.text.DefaultHighlighter
 
 /**
@@ -94,6 +97,7 @@ class TailLogsPanel(private val project: Project) : JPanel(BorderLayout()), Disp
     private val previousCheckBox = JBCheckBox("Previous (-p)", false)
 
     private val startTailButton = JButton("Start Tail", AllIcons.Actions.Execute)
+    private val logFilesButton = JButton("Log Files...", AllIcons.FileTypes.Text)
     private val multiPodButton = JButton("Multi-Pod...", AllIcons.Actions.ShowAsTree)
     private val stopAllButton = JButton("Stop All", AllIcons.Actions.Suspend)
     private val closeAllButton = JButton("Close All Tabs", AllIcons.Actions.Close)
@@ -136,6 +140,23 @@ class TailLogsPanel(private val project: Project) : JPanel(BorderLayout()), Disp
                 }
                 add(startTailButton)
 
+                logFilesButton.toolTipText = "Tail files inside the selected pod container"
+                logFilesButton.addActionListener {
+                    val pod = availablePods.find { it.name == podComboBox.selectedItem as? String }
+                    if (pod == null) {
+                        Messages.showWarningDialog(project, "Please select a pod to tail files from.", "No Pod Selected")
+                    } else {
+                        val selectedContainer = containerComboBox.selectedItem as? String
+                        val targetContainer = selectedContainer?.takeUnless { it.startsWith("(") }
+                        promptAndTailLogFiles(
+                            KubernetesSshSettings.getInstance(project).state.getActiveProfile(),
+                            pod,
+                            targetContainer
+                        )
+                    }
+                }
+                add(logFilesButton)
+
                 multiPodButton.toolTipText = "Select and tail multiple pods concurrently in one aggregated view or separate tabs"
                 multiPodButton.addActionListener {
                     showMultiPodSelectionDialog()
@@ -161,7 +182,7 @@ class TailLogsPanel(private val project: Project) : JPanel(BorderLayout()), Disp
                 add(timestampsCheckBox)
                 add(previousCheckBox)
                 add(JBLabel("Tail Lines:"))
-                tailLinesComboBox.selectedItem = "200"
+                tailLinesComboBox.selectedItem = "All"
                 tailLinesComboBox.toolTipText = "Initial number of lines to fetch before following"
                 add(tailLinesComboBox)
             }
@@ -426,8 +447,8 @@ class TailLogsPanel(private val project: Project) : JPanel(BorderLayout()), Disp
         val follow = followCheckBox.isSelected
         val timestamps = timestampsCheckBox.isSelected
         val previous = previousCheckBox.isSelected
-        val tailLinesStr = tailLinesComboBox.selectedItem as? String ?: "200"
-        val tailLines = if (tailLinesStr.equals("All", ignoreCase = true)) -1 else tailLinesStr.toIntOrNull() ?: 200
+        val tailLinesStr = tailLinesComboBox.selectedItem as? String ?: "All"
+        val tailLines = if (tailLinesStr.equals("All", ignoreCase = true)) -1 else tailLinesStr.toIntOrNull() ?: -1
 
         tailPod(
             profile = profile,
@@ -450,7 +471,7 @@ class TailLogsPanel(private val project: Project) : JPanel(BorderLayout()), Disp
         podName: String,
         container: String? = null,
         follow: Boolean = true,
-        tailLines: Int = 200,
+        tailLines: Int = -1,
         timestamps: Boolean = false,
         previous: Boolean = false
     ) {
@@ -466,6 +487,64 @@ class TailLogsPanel(private val project: Project) : JPanel(BorderLayout()), Disp
         )
     }
 
+    fun promptAndTailLogFiles(profile: SshProfile, pod: PodInfo, container: String? = null) {
+        val settings = KubernetesSshSettings.getInstance(project).state
+        val workload = podWorkloadKey(pod)
+        val savedTarget = settings.findLogFileTarget(profile.id, pod.namespace, workload)
+        val dialog = LogFilesDialog(
+            project = project,
+            pod = pod,
+            initialFiles = savedTarget?.files?.joinToString("\n").orEmpty(),
+            initialContainer = container ?: savedTarget?.container
+        )
+        if (!dialog.showAndGet()) return
+
+        val files = parseLogFilePaths(dialog.filePathsText)
+        val selectedContainer = dialog.selectedContainer.orEmpty()
+        settings.saveLogFileTarget(profile.id, pod.namespace, workload, selectedContainer, files)
+        if (files.isEmpty()) {
+            Messages.showWarningDialog(project, "Enter at least one file path to tail.", "No Log Files")
+            return
+        }
+
+        tailPodFiles(profile, pod, dialog.selectedContainer, files, workload)
+    }
+
+    private fun tailPodFiles(
+        profile: SshProfile,
+        pod: PodInfo,
+        container: String?,
+        files: List<String>,
+        workload: String = podWorkloadKey(pod)
+    ) {
+        val tailLinesText = tailLinesComboBox.selectedItem as? String ?: "All"
+        val tailLines = if (tailLinesText.equals("All", ignoreCase = true)) -1 else tailLinesText.toIntOrNull() ?: -1
+        val title = "${pod.name}: files"
+        val session = TailLogSession(
+            project = project,
+            profile = profile,
+            namespace = pod.namespace,
+            podNames = listOf(pod.name),
+            container = container,
+            follow = followCheckBox.isSelected,
+            tailLines = tailLines,
+            timestamps = false,
+            previous = false,
+            title = title,
+            onClose = { s -> closeSession(s) },
+            logFiles = files,
+            workloadKey = workload
+        )
+
+        activeSessions.add(session)
+        ensureTabbedPaneVisible()
+        val tabIndex = tabbedPane.tabCount
+        tabbedPane.addTab(title, session.component)
+        tabbedPane.setTabComponentAt(tabIndex, createTabHeader(session))
+        tabbedPane.selectedIndex = tabIndex
+        session.start()
+    }
+
     /**
      * Starts a tail log session for one or multiple pods.
      * When multiple pods are specified, creates an aggregated multi-pod tail session with colored prefixes.
@@ -476,7 +555,7 @@ class TailLogsPanel(private val project: Project) : JPanel(BorderLayout()), Disp
         podNames: List<String>,
         container: String? = null,
         follow: Boolean = true,
-        tailLines: Int = 200,
+        tailLines: Int = -1,
         timestamps: Boolean = false,
         previous: Boolean = false
     ) {
@@ -593,8 +672,8 @@ class TailLogsPanel(private val project: Project) : JPanel(BorderLayout()), Disp
                 val follow = followCheckBox.isSelected
                 val timestamps = timestampsCheckBox.isSelected
                 val previous = previousCheckBox.isSelected
-                val tailLinesStr = tailLinesComboBox.selectedItem as? String ?: "200"
-                val tailLines = if (tailLinesStr.equals("All", ignoreCase = true)) -1 else tailLinesStr.toIntOrNull() ?: 200
+                val tailLinesStr = tailLinesComboBox.selectedItem as? String ?: "All"
+                val tailLines = if (tailLinesStr.equals("All", ignoreCase = true)) -1 else tailLinesStr.toIntOrNull() ?: -1
 
                 if (dialog.isOpenAsSeparateTabs()) {
                     for (podName in selected) {
@@ -616,6 +695,67 @@ class TailLogsPanel(private val project: Project) : JPanel(BorderLayout()), Disp
     }
 }
 
+internal fun pauseAutoScrollOnManualScroll(scrollPane: JScrollPane, autoScrollCheckBox: JCheckBox) {
+    val scrollBar = scrollPane.verticalScrollBar
+    scrollPane.addMouseWheelListener { event ->
+        if (event.wheelRotation < 0) {
+            autoScrollCheckBox.isSelected = false
+        } else if (event.wheelRotation > 0) {
+            SwingUtilities.invokeLater {
+                if (isScrolledToBottom(scrollBar)) {
+                    autoScrollCheckBox.isSelected = true
+                }
+            }
+        }
+    }
+    scrollBar.addAdjustmentListener { event ->
+        if (event.valueIsAdjusting) {
+            autoScrollCheckBox.isSelected = isScrolledToBottom(scrollBar)
+        }
+    }
+}
+
+internal fun isScrolledToBottom(scrollBar: JScrollBar, tolerance: Int = 2): Boolean =
+    scrollBar.value + scrollBar.visibleAmount >= scrollBar.maximum - tolerance
+
+internal fun disableCaretAutoScroll(textArea: JTextArea) {
+    (textArea.caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
+}
+
+internal fun podWorkloadKey(pod: PodInfo): String =
+    pod.deploymentName.ifBlank { pod.ownerName.ifBlank { pod.name } }
+
+internal fun parseLogFilePaths(text: String): List<String> =
+    text.split(Regex("[\\r\\n,]+"))
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+
+internal fun buildTailFilesCommand(
+    kubectl: String,
+    pod: String,
+    ns: String,
+    container: String?,
+    files: List<String>,
+    tailLines: Int,
+    follow: Boolean
+): String {
+    require(files.isNotEmpty()) { "At least one file path is required" }
+    val containerFlag = if (!container.isNullOrBlank()) " -c $container" else ""
+    val lineCount = if (tailLines > 0) tailLines.toString() else "+1"
+    val followFlag = if (follow) " -F" else ""
+    val quotedFiles = files.joinToString(" ") { "'${it.replace("'", "'\\''")}'" }
+    return "$kubectl exec $pod -n $ns$containerFlag -- tail -n $lineCount$followFlag $quotedFiles"
+}
+
+internal fun selectReplacementPod(pods: List<PodInfo>, workload: String, previousPod: String): PodInfo? {
+    val runningForWorkload = pods.filter {
+        podWorkloadKey(it) == workload && (it.status.equals("Running", ignoreCase = true) || it.rawPhase.equals("Running", ignoreCase = true))
+    }
+    return runningForWorkload.firstOrNull { it.name != previousPod }
+        ?: runningForWorkload.firstOrNull { it.name == previousPod }
+}
+
 /**
  * Individual tailing session for one or multiple pods.
  */
@@ -630,7 +770,9 @@ class TailLogSession(
     val timestamps: Boolean,
     val previous: Boolean,
     val title: String,
-    private val onClose: (TailLogSession) -> Unit
+    private val onClose: (TailLogSession) -> Unit,
+    private val logFiles: List<String>? = null,
+    private val workloadKey: String? = null
 ) : Disposable {
 
     val component: JComponent
@@ -651,10 +793,12 @@ class TailLogSession(
 
     private val isStreaming = AtomicBoolean(false)
     private val isPaused = AtomicBoolean(false)
+    private val streamGeneration = AtomicInteger(0)
     private var isDisposed = false
+    @Volatile
+    private var currentPodName: String = podNames.firstOrNull().orEmpty()
 
     private val activeChannels = mutableListOf<ChannelExec>()
-    private val activeSessions = mutableListOf<Session>()
 
     private val logBuffer = ConcurrentLinkedQueue<String>()
     private val lineCounter = AtomicInteger(0)
@@ -663,6 +807,7 @@ class TailLogSession(
     private val maxBufferLines = 8000
 
     init {
+        disableCaretAutoScroll(textArea)
         component = JPanel(BorderLayout()).apply {
             border = JBUI.Borders.empty(2)
 
@@ -732,11 +877,7 @@ class TailLogSession(
                 lineWrap = false
             }
 
-            scrollPane.verticalScrollBar.addAdjustmentListener {
-                if (autoScrollCheckBox.isSelected && !scrollPane.verticalScrollBar.valueIsAdjusting) {
-                    scrollPane.verticalScrollBar.value = scrollPane.verticalScrollBar.maximum
-                }
-            }
+            pauseAutoScrollOnManualScroll(scrollPane, autoScrollCheckBox)
 
             add(scrollPane, BorderLayout.CENTER)
 
@@ -765,35 +906,34 @@ class TailLogSession(
 
     fun start() {
         if (isStreaming.getAndSet(true)) return
+        val generation = streamGeneration.incrementAndGet()
 
         statusTextLabel.text = "Connecting SSH session for ${podNames.joinToString(", ")}..."
         statusIconLabel.icon = AllIcons.Process.Step_1
 
-        for (podName in podNames) {
+        val podsToStream = if (logFiles != null) listOf(currentPodName) else podNames
+        for (podName in podsToStream) {
             ApplicationManager.getApplication().executeOnPooledThread {
-                streamPodLogs(podName)
+                streamPodLogs(podName, generation)
             }
         }
 
         // Start UI batch flusher
-        scheduleBatchFlusher()
+        scheduleBatchFlusher(generation)
     }
 
-    private fun streamPodLogs(podName: String) {
-        var session: Session? = null
+    private fun isSessionActive(generation: Int): Boolean =
+        !isDisposed && isStreaming.get() && streamGeneration.get() == generation
+
+    private fun streamPodLogs(podName: String, generation: Int) {
+        if (logFiles != null) {
+            streamPodFiles(currentPodName.ifBlank { podName }, generation)
+            return
+        }
+
         var channel: ChannelExec? = null
 
         try {
-            session = SshSessionPool.createNewSession(profile)
-            session.connect(profile.connectionTimeoutSeconds * 1000)
-            synchronized(activeSessions) {
-                if (isDisposed) {
-                    session.disconnect()
-                    return
-                }
-                activeSessions.add(session)
-            }
-
             val followFlag = if (follow) " -f" else ""
             val tailFlag = if (tailLines > 0) " --tail=$tailLines" else ""
             val containerFlag = if (!container.isNullOrBlank()) " -c $container" else ""
@@ -802,15 +942,12 @@ class TailLogSession(
 
             val command = "${profile.kubectlPath} logs $podName -n $namespace$followFlag$tailFlag$containerFlag$timestampsFlag$previousFlag"
 
-            channel = session.openChannel("exec") as ChannelExec
-            channel.setCommand(command)
-
-            val inputStream = channel.inputStream
-            val errStream = channel.errStream
-
-            channel.connect(profile.connectionTimeoutSeconds * 1000)
+            val openedChannel = SshSessionPool.openExecChannel(profile, command)
+            channel = openedChannel.channel
+            val inputStream = openedChannel.output
+            val errStream = openedChannel.error
             synchronized(activeChannels) {
-                if (isDisposed) {
+                if (!isSessionActive(generation)) {
                     channel.disconnect()
                     return
                 }
@@ -818,8 +955,10 @@ class TailLogSession(
             }
 
             SwingUtilities.invokeLater {
-                statusTextLabel.text = "Tailing logs for $title (Streaming...)"
-                statusIconLabel.icon = AllIcons.Debugger.ThreadRunning
+                if (isSessionActive(generation)) {
+                    statusTextLabel.text = "Tailing logs for $title (Streaming...)"
+                    statusIconLabel.icon = AllIcons.Debugger.ThreadRunning
+                }
             }
 
             val reader = BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8))
@@ -828,7 +967,7 @@ class TailLogSession(
             val prefix = if (podNames.size > 1) "[$podName] " else ""
 
             // Read output
-            while (!isDisposed && isStreaming.get()) {
+            while (isSessionActive(generation)) {
                 var readAny = false
 
                 while (reader.ready()) {
@@ -869,35 +1008,151 @@ class TailLogSession(
 
             if (!follow || channel.isClosed) {
                 SwingUtilities.invokeLater {
-                    if (isStreaming.get() && !isDisposed) {
+                    if (isSessionActive(generation)) {
                         statusTextLabel.text = "Stream completed for $podName."
                         statusIconLabel.icon = AllIcons.General.Information
                     }
                 }
             }
         } catch (e: Exception) {
-            if (!isDisposed) {
+            if (isSessionActive(generation)) {
                 logBuffer.add("[SSH ERROR] ${e.message}\n")
                 SwingUtilities.invokeLater {
-                    statusTextLabel.text = "Error: ${e.message}"
-                    statusIconLabel.icon = AllIcons.General.Error
+                    if (isSessionActive(generation)) {
+                        statusTextLabel.text = "Error: ${e.message}"
+                        statusIconLabel.icon = AllIcons.General.Error
+                    }
                 }
             }
         } finally {
             try {
                 channel?.disconnect()
             } catch (_: Exception) {}
-            try {
-                session?.disconnect()
-            } catch (_: Exception) {}
             synchronized(activeChannels) { activeChannels.remove(channel) }
-            synchronized(activeSessions) { activeSessions.remove(session) }
         }
     }
 
-    private fun scheduleBatchFlusher() {
+    private fun streamPodFiles(initialPodName: String, generation: Int) {
+        var podName = initialPodName
+        while (isSessionActive(generation)) {
+            var channel: ChannelExec? = null
+            var streamClosed = false
+            var failureMessage: String? = null
+            try {
+                val command = buildTailFilesCommand(
+                    profile.kubectlPath,
+                    podName,
+                    namespace,
+                    container,
+                    logFiles.orEmpty(),
+                    tailLines,
+                    follow
+                )
+                val openedChannel = SshSessionPool.openExecChannel(profile, command)
+                channel = openedChannel.channel
+                synchronized(activeChannels) {
+                    if (!isSessionActive(generation)) {
+                        channel.disconnect()
+                        return
+                    }
+                    activeChannels.add(channel)
+                }
+
+                SwingUtilities.invokeLater {
+                    if (isSessionActive(generation)) {
+                        statusTextLabel.text = "Tailing files in $podName (Streaming...)"
+                        statusIconLabel.icon = AllIcons.Debugger.ThreadRunning
+                    }
+                }
+
+                val reader = BufferedReader(InputStreamReader(openedChannel.output, Charsets.UTF_8))
+                val errReader = BufferedReader(InputStreamReader(openedChannel.error, Charsets.UTF_8))
+                while (isSessionActive(generation)) {
+                    var readAny = false
+                    while (reader.ready()) {
+                        val line = reader.readLine() ?: break
+                        readAny = true
+                        if (!isPaused.get()) logBuffer.add("${stripAnsiCodes(line)}\n")
+                    }
+                    while (errReader.ready()) {
+                        val line = errReader.readLine() ?: break
+                        readAny = true
+                        if (!isPaused.get()) logBuffer.add("[ERR] ${stripAnsiCodes(line)}\n")
+                    }
+                    if (channel.isClosed) {
+                        while (reader.ready()) {
+                            val line = reader.readLine() ?: break
+                            logBuffer.add("${stripAnsiCodes(line)}\n")
+                        }
+                        while (errReader.ready()) {
+                            val line = errReader.readLine() ?: break
+                            logBuffer.add("[ERR] ${stripAnsiCodes(line)}\n")
+                        }
+                        break
+                    }
+                    if (!readAny) Thread.sleep(50)
+                }
+                streamClosed = channel.isClosed
+            } catch (e: Exception) {
+                if (isSessionActive(generation)) failureMessage = e.message ?: e.javaClass.simpleName
+            } finally {
+                try {
+                    channel?.disconnect()
+                } catch (_: Exception) {}
+                synchronized(activeChannels) { activeChannels.remove(channel) }
+            }
+
+            if (!isSessionActive(generation)) return
+            if (!follow) {
+                SwingUtilities.invokeLater {
+                    if (isSessionActive(generation)) {
+                        statusTextLabel.text = failureMessage?.let { "Error: $it" } ?: "Stream completed for $podName."
+                        statusIconLabel.icon = if (failureMessage == null) AllIcons.General.Information else AllIcons.General.Error
+                    }
+                }
+                return
+            }
+
+            if (!streamClosed && failureMessage == null) return
+            if (failureMessage != null) logBuffer.add("[SSH ERROR] $failureMessage\n")
+            val workload = workloadKey ?: podName
+            logBuffer.add("--- stream ended, waiting for new pod of $workload ---\n")
+            SwingUtilities.invokeLater {
+                if (isSessionActive(generation)) {
+                    statusTextLabel.text = "Waiting for a Running pod of $workload..."
+                    statusIconLabel.icon = AllIcons.Process.Step_1
+                }
+            }
+
+            val replacement = awaitReplacementPod(workload, podName, generation) ?: return
+            currentPodName = replacement.name
+            podName = replacement.name
+            logBuffer.add("--- following ${replacement.name} ---\n")
+        }
+    }
+
+    private fun awaitReplacementPod(workload: String, previousPod: String, generation: Int): PodInfo? {
+        while (isSessionActive(generation)) {
+            Thread.sleep(3000)
+            if (!isSessionActive(generation)) return null
+            try {
+                val pods = KubernetesSshClient(profile).getPods(namespace)
+                val replacement = selectReplacementPod(pods, workload, previousPod)
+                if (replacement != null) return replacement
+            } catch (e: Exception) {
+                if (isSessionActive(generation)) {
+                    SwingUtilities.invokeLater {
+                        if (isSessionActive(generation)) statusTextLabel.text = "Waiting for pod list: ${e.message}"
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun scheduleBatchFlusher(generation: Int) {
         ApplicationManager.getApplication().executeOnPooledThread {
-            while (!isDisposed && isStreaming.get()) {
+            while (isSessionActive(generation)) {
                 val batch = StringBuilder()
                 var count = 0
                 while (count < 200) {
@@ -910,26 +1165,42 @@ class TailLogSession(
                     val linesAdded = count
                     val newText = batch.toString()
                     ApplicationManager.getApplication().invokeLater({
-                        if (!isDisposed) {
+                        if (isSessionActive(generation)) {
+                            val stickToBottom = autoScrollCheckBox.isSelected &&
+                                isScrolledToBottom(scrollPane.verticalScrollBar)
+                            val viewport = scrollPane.viewport
+                            val oldViewPosition = viewport.viewPosition
+                            val anchorOffset = if (stickToBottom) {
+                                null
+                            } else {
+                                textArea.viewToModel2D(oldViewPosition)
+                            }
                             fullTextCache.append(newText)
                             textArea.append(newText)
-                            val total = lineCounter.addAndGet(linesAdded)
-                            lineCountLabel.text = "$total lines"
+                            var total = lineCounter.addAndGet(linesAdded)
+                            var cut = 0
 
                             // Prune buffer if too long
                             if (total > maxBufferLines + 1000) {
-                                val currentText = textArea.text
-                                val lines = currentText.lines()
-                                if (lines.size > maxBufferLines) {
-                                    val retained = lines.takeLast(maxBufferLines).joinToString("\n")
-                                    textArea.text = retained
-                                    fullTextCache = StringBuilder(retained)
-                                    lineCounter.set(maxBufferLines)
+                                val linesToRemove = total - maxBufferLines
+                                if (linesToRemove > 0 && linesToRemove < textArea.lineCount) {
+                                    cut = textArea.getLineStartOffset(linesToRemove)
+                                    textArea.document.remove(0, cut)
+                                    fullTextCache.delete(0, cut)
+                                    total = lineCounter.addAndGet(-linesToRemove)
                                 }
                             }
+                            lineCountLabel.text = "$total lines"
 
-                            if (autoScrollCheckBox.isSelected) {
+                            if (stickToBottom) {
                                 textArea.caretPosition = textArea.document.length
+                            } else {
+                                val newAnchorOffset = ((anchorOffset ?: 0) - cut)
+                                    .coerceIn(0, textArea.document.length)
+                                val anchorBounds = textArea.modelToView2D(newAnchorOffset)?.bounds
+                                if (anchorBounds != null) {
+                                    viewport.viewPosition = Point(oldViewPosition.x, anchorBounds.y)
+                                }
                             }
                         }
                     }, ModalityState.any())
@@ -968,22 +1239,18 @@ class TailLogSession(
 
     fun stop() {
         isStreaming.set(false)
+        val stoppedGeneration = streamGeneration.incrementAndGet()
         synchronized(activeChannels) {
             for (ch in activeChannels) {
                 try { ch.disconnect() } catch (_: Exception) {}
             }
             activeChannels.clear()
         }
-        synchronized(activeSessions) {
-            for (sess in activeSessions) {
-                try { sess.disconnect() } catch (_: Exception) {}
-            }
-            activeSessions.clear()
-        }
-
         SwingUtilities.invokeLater {
-            statusTextLabel.text = "Stream stopped."
-            statusIconLabel.icon = AllIcons.Actions.Suspend
+            if (!isStreaming.get() && streamGeneration.get() == stoppedGeneration) {
+                statusTextLabel.text = "Stream stopped."
+                statusIconLabel.icon = AllIcons.Actions.Suspend
+            }
         }
     }
 
@@ -1024,6 +1291,52 @@ class TailLogSession(
     override fun dispose() {
         isDisposed = true
         stop()
+    }
+}
+
+class LogFilesDialog(
+    project: Project,
+    private val pod: PodInfo,
+    initialFiles: String,
+    initialContainer: String?
+) : DialogWrapper(project, true) {
+
+    private val filesTextArea = JBTextArea().apply {
+        text = initialFiles
+        rows = 9
+        columns = 48
+        lineWrap = false
+    }
+    private val containerComboBox = ComboBox<String>()
+
+    val filePathsText: String get() = filesTextArea.text
+    val selectedContainer: String?
+        get() = (containerComboBox.selectedItem as? String)?.takeUnless { it.startsWith("(") }
+
+    init {
+        title = "Tail Log Files in ${pod.name}"
+        containerComboBox.addItem("(Default Container)")
+        pod.containers.distinct().forEach { containerComboBox.addItem(it) }
+        if (!initialContainer.isNullOrBlank() && pod.containers.none { it == initialContainer }) {
+            containerComboBox.addItem(initialContainer)
+        }
+        containerComboBox.selectedItem = initialContainer?.takeIf { it.isNotBlank() } ?: "(Default Container)"
+        init()
+    }
+
+    override fun createCenterPanel(): JComponent = JPanel().apply {
+        layout = BoxLayout(this, BoxLayout.Y_AXIS)
+        preferredSize = Dimension(JBUI.scale(480), JBUI.scale(340))
+
+        add(JBLabel("Container:"))
+        add(containerComboBox)
+        add(Box.createVerticalStrut(JBUI.scale(8)))
+        add(JBLabel("File paths (one per line or comma-separated):"))
+        add(JBLabel("Paths are passed literally; shell globs are not expanded." ).apply {
+            foreground = JBColor.GRAY
+        })
+        add(Box.createVerticalStrut(JBUI.scale(4)))
+        add(JBScrollPane(filesTextArea))
     }
 }
 

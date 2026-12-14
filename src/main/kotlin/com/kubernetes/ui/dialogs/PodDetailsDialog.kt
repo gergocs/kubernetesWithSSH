@@ -17,7 +17,7 @@ class PodDetailsDialog(
     private val titleText: String,
     private val contentText: String,
     private val onEditDeployment: (() -> Unit)? = null
-) : DialogWrapper(project, true) {
+) : DialogWrapper(project, true, DialogWrapper.IdeModalityType.MODELESS) {
 
     init {
         title = titleText

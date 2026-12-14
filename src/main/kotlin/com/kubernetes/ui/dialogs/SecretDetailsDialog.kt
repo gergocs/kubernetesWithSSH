@@ -39,7 +39,7 @@ class SecretDetailsDialog(
     private val profile: SshProfile,
     private val secret: SecretInfo,
     private val onSecretUpdated: (() -> Unit)? = null
-) : DialogWrapper(project, true) {
+) : DialogWrapper(project, true, DialogWrapper.IdeModalityType.MODELESS) {
 
     private val dataTextArea = JBTextArea().apply {
         font = Font(Font.MONOSPACED, Font.PLAIN, 12)

@@ -27,6 +27,7 @@ import com.intellij.util.ui.JBUI
 import com.kubernetes.cache.KubernetesDataCache
 import com.kubernetes.cache.KubernetesPrefetchService
 import com.kubernetes.model.ConfigMapInfo
+import com.kubernetes.model.CommandResult
 import com.kubernetes.model.CronJobInfo
 import com.kubernetes.model.DaemonSetInfo
 import com.kubernetes.model.DeploymentInfo
@@ -47,7 +48,7 @@ import com.kubernetes.terminal.TerminalLauncher
 import com.kubernetes.ui.dialogs.ConfigMapDetailsDialog
 import com.kubernetes.ui.dialogs.EditDeploymentDialog
 import com.kubernetes.ui.dialogs.PodDetailsDialog
-import com.kubernetes.ui.dialogs.ResourceYamlDialog
+import com.kubernetes.ui.dialogs.ResourceYamlEditor
 import com.kubernetes.ui.dialogs.SecretDetailsDialog
 import com.kubernetes.ui.dialogs.SelectContainerDialog
 import java.awt.BorderLayout
@@ -56,20 +57,28 @@ import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Font
 import java.awt.Toolkit
+import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
+import java.awt.event.ActionEvent
+import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import java.io.File
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.swing.AbstractAction
 import javax.swing.Box
 import javax.swing.BoxLayout
 import javax.swing.JMenu
 import javax.swing.JMenuItem
+import javax.swing.JComponent
+import javax.swing.KeyStroke
 import javax.swing.JPanel
 import javax.swing.JPopupMenu
 import javax.swing.ListSelectionModel
 import javax.swing.Timer
+import javax.swing.TransferHandler
 import javax.swing.event.DocumentEvent
 import javax.swing.table.TableRowSorter
 
@@ -78,6 +87,7 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
     var onNavigateToDockerImage: ((String) -> Unit)? = null
     var onNavigateToKubectl: ((String) -> Unit)? = null
     var onNavigateToTailLogs: ((SshProfile, String, List<String>, String?, Boolean, Int, Boolean, Boolean) -> Unit)? = null
+    var onNavigateToTailLogFiles: ((SshProfile, PodInfo) -> Unit)? = null
     var onProfileChanged: ((SshProfile) -> Unit)? = null
 
     private val tableModel = PodTableModel()
@@ -144,7 +154,7 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
                     e.presentation.isEnabled = table.selectedRow >= 0
                 }
             })
-            add(object : AnAction("Edit Deployment", "Edit Kubernetes deployment YAML, scale replicas, update images, and restart rollouts", AllIcons.Actions.Edit) {
+            add(object : AnAction("Edit Deployment YAML", "Open the selected deployment YAML in the IntelliJ editor", AllIcons.Actions.Edit) {
                 override fun actionPerformed(e: AnActionEvent) {
                     val resType = tableModel.getResourceType()
                     val ns = namespaceComboBox.selectedItem as? String ?: "default"
@@ -199,10 +209,6 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
             add(object : AnAction("Delete Resource", "Delete the selected Kubernetes resource", AllIcons.Actions.Cancel) {
                 override fun actionPerformed(e: AnActionEvent) {
                     deleteSelectedResource(force = false)
-                }
-
-                override fun update(e: AnActionEvent) {
-                    e.presentation.isEnabled = table.selectedRow >= 0
                 }
             })
             addSeparator()
@@ -354,6 +360,7 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
         table.apply {
             setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION)
             rowSorter = TableRowSorter(tableModel)
+            installResourceDeleteKeyBinding(this) { deleteSelectedResource(force = false) }
             setDefaultRenderer(Any::class.java, PodStatusCellRenderer())
             tableHeader.reorderingAllowed = false
             rowHeight = JBUI.scale(24)
@@ -397,6 +404,9 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
         }
 
         val scrollPane = JBScrollPane(table)
+        installYamlDropTarget(this)
+        installYamlDropTarget(scrollPane)
+        installYamlDropTarget(table)
         add(scrollPane, BorderLayout.CENTER)
 
         // Bottom Status Bar
@@ -408,6 +418,85 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
             add(statusLabel, BorderLayout.WEST)
         }
         add(bottomPanel, BorderLayout.SOUTH)
+    }
+
+    private fun installYamlDropTarget(component: JComponent) {
+        component.transferHandler = object : TransferHandler() {
+            override fun canImport(support: TransferSupport): Boolean {
+                if (!support.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) return false
+                val files = support.transferable.getTransferData(DataFlavor.javaFileListFlavor) as? List<*> ?: return false
+                return files.isNotEmpty() && files.all { file ->
+                    file is File && file.isFile && file.name.endsWith(".yaml", ignoreCase = true)
+                }
+            }
+
+            override fun importData(support: TransferSupport): Boolean {
+                if (!canImport(support)) return false
+                val files = (support.transferable.getTransferData(DataFlavor.javaFileListFlavor) as List<*>).filterIsInstance<File>()
+                applyDroppedYamlFiles(files)
+                return true
+            }
+
+            override fun getSourceActions(c: JComponent): Int = COPY
+        }
+    }
+
+    private fun applyDroppedYamlFiles(files: List<File>) {
+        val settings = KubernetesSshSettings.getInstance(project).state
+        val profile = profileComboBox.selectedItem as? SshProfile ?: settings.getActiveProfile()
+        if (profile.host.isBlank()) {
+            Messages.showWarningDialog(project, "Configure an SSH profile before applying YAML files.", "SSH Profile Required")
+            return
+        }
+
+        val namespace = namespaceComboBox.selectedItem as? String
+            ?: profile.defaultNamespace.ifBlank { "default" }
+        val fileList = files.joinToString("\n") { "• ${it.name}" }
+        val confirmation = Messages.showYesNoDialog(
+            project,
+            "Apply these YAML file(s) to namespace '$namespace' using profile '${profile.name}'?\n\n$fileList\n\nExisting resources may be updated.",
+            "Apply Kubernetes YAML",
+            AllIcons.General.Warning
+        )
+        if (confirmation != Messages.YES) return
+
+        statusLabel.text = "Applying ${files.size} YAML file(s) to namespace '$namespace'..."
+        ApplicationManager.getApplication().executeOnPooledThread {
+            try {
+                val yamlContent = files.map { it.readText(Charsets.UTF_8).trim() }
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n---\n")
+                if (yamlContent.isBlank()) {
+                    throw IllegalArgumentException("The selected YAML file(s) are empty.")
+                }
+
+                val result = KubernetesSshClient(profile).applyResourceYaml(namespace, yamlContent)
+                val resultMessage = if (result.isSuccess) result.output else result.error.ifBlank { result.output }
+                ApplicationManager.getApplication().invokeLater {
+                    if (isDisposed || project.isDisposed) return@invokeLater
+                    if (result.isSuccess) {
+                        KubernetesDataCache.invalidateNamespace(profile.id, namespace)
+                        statusLabel.text = "Applied ${files.size} YAML file(s) to namespace '$namespace'."
+                        Messages.showInfoMessage(project, resultMessage.ifBlank { "Manifest(s) applied successfully." }, "Apply Kubernetes YAML")
+                        val selectedNamespace = namespaceComboBox.selectedItem as? String
+                        if (selectedNamespace == namespace) {
+                            val resourceType = resourceComboBox.selectedItem as? ResourceType ?: ResourceType.PODS
+                            loadResources(resourceType, namespace)
+                        }
+                    } else {
+                        statusLabel.text = "Failed to apply YAML: $resultMessage"
+                        Messages.showErrorDialog(project, "Failed to apply YAML file(s):\n$resultMessage", "Apply Kubernetes YAML Failed")
+                    }
+                }
+            } catch (e: Exception) {
+                ApplicationManager.getApplication().invokeLater {
+                    if (isDisposed || project.isDisposed) return@invokeLater
+                    val error = e.message ?: "Unknown error"
+                    statusLabel.text = "Failed to apply YAML: $error"
+                    Messages.showErrorDialog(project, "Failed to apply YAML file(s):\n$error", "Apply Kubernetes YAML Failed")
+                }
+            }
+        }
     }
 
     private fun updateColumnWidths() {
@@ -682,6 +771,12 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
             font = font.deriveFont(Font.BOLD)
             addActionListener {
                 onNavigateToTailLogs?.invoke(profile, pod.namespace, listOf(pod.name), null, true, 200, false, false)
+            }
+        })
+        menu.add(JMenuItem("Tail Log Files in Pod...").apply {
+            icon = AllIcons.FileTypes.Text
+            addActionListener {
+                onNavigateToTailLogFiles?.invoke(profile, pod)
             }
         })
         if (pod.containers.size > 1) {
@@ -1493,10 +1588,14 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
     private fun buildConfigMapPopupMenu(menu: JPopupMenu) {
         val cm = getSelectedConfigMap() ?: return
 
-        menu.add(JMenuItem("View Data & Edit YAML...").apply {
+        menu.add(JMenuItem("View ConfigMap Data...").apply {
             icon = AllIcons.Nodes.Property
             font = font.deriveFont(Font.BOLD)
             addActionListener { showSelectedResourceDetails() }
+        })
+        menu.add(JMenuItem("Edit ConfigMap YAML in IntelliJ Editor...").apply {
+            icon = AllIcons.FileTypes.Yaml
+            addActionListener { openSelectedConfigMapYaml() }
         })
         menu.add(JMenuItem("Describe ConfigMap...").apply {
             icon = AllIcons.Actions.PreviewDetails
@@ -1576,10 +1675,10 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
                 onNavigateToTailLogs?.invoke(profile, dep.namespace, targetPods, null, true, 200, false, false)
             }
         })
-        menu.add(JMenuItem("Edit Deployment (Scale, Images, Rollout)...").apply {
+        menu.add(JMenuItem("Deployment Operations (Scale, Images, Rollout)...").apply {
             icon = AllIcons.Actions.Edit
             addActionListener {
-                openEditDeploymentDialog(deploymentName = dep.name, namespace = dep.namespace)
+                openDeploymentOperationsDialog(deploymentName = dep.name, namespace = dep.namespace)
             }
         })
         menu.add(JMenuItem("View / Edit Deployment YAML...").apply {
@@ -2416,8 +2515,13 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
 
     private fun deleteSelectedResource(force: Boolean) {
         val resType = tableModel.getResourceType()
-        val resName = getSelectedResourceName() ?: return
-        val currentNamespace = namespaceComboBox.selectedItem as? String ?: getSelectedResourceNamespace() ?: "default"
+        val resName = getSelectedResourceName() ?: run {
+            Messages.showWarningDialog(project, "Select a resource to delete.", "No Resource Selected")
+            return
+        }
+        val currentNamespace = getSelectedResourceNamespace()?.takeIf { it.isNotBlank() }
+            ?: (namespaceComboBox.selectedItem as? String)?.takeIf { it.isNotBlank() }
+            ?: "default"
         val profile = KubernetesSshSettings.getInstance(project).state.getActiveProfile()
 
         val warningMsg = if (force) {
@@ -2442,10 +2546,13 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
 
             override fun run(indicator: ProgressIndicator) {
                 indicator.text = "Executing kubectl delete ${resType.singularName} $resName..."
-                val client = KubernetesSshClient(profile)
-                val cmdResult = client.deleteResource(resType.singularName, currentNamespace, resName, force)
+                val cmdResult = executeResourceDeletion {
+                    KubernetesSshClient(profile).deleteResource(resType.singularName, currentNamespace, resName, force)
+                }
                 deleteSuccess = cmdResult.isSuccess
-                errorOutput = cmdResult.error.ifBlank { cmdResult.output }
+                errorOutput = cmdResult.error.ifBlank {
+                    cmdResult.output.ifBlank { "kubectl delete failed with exit code ${cmdResult.exitCode}." }
+                }
             }
 
             override fun onSuccess() {
@@ -2492,7 +2599,7 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
         )
         if (opened) {
             val containerMsg = if (containerToExec.isNotBlank()) " (container: $containerToExec)" else ""
-            statusLabel.text = "Opened terminal for pod '${pod.name}'$containerMsg in built-in IntelliJ Terminal."
+            statusLabel.text = "Connecting terminal for pod '${pod.name}'$containerMsg in built-in IntelliJ Terminal..."
         } else {
             Messages.showWarningDialog(
                 project,
@@ -2598,10 +2705,10 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
         val resName = getSelectedResourceName() ?: return
 
         when (resType) {
-            ResourceType.CONFIG_MAPS -> showSelectedConfigMapDetails()
+            ResourceType.CONFIG_MAPS -> openSelectedConfigMapYaml()
             ResourceType.SECRETS -> showSelectedSecretDetails()
             else -> {
-                val dialog = ResourceYamlDialog(
+                ResourceYamlEditor.open(
                     project,
                     profile,
                     resType.singularName,
@@ -2610,7 +2717,6 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
                 ) {
                     loadResources(resType, currentNs)
                 }
-                dialog.show()
             }
         }
     }
@@ -2895,7 +3001,7 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
     private fun showSelectedServiceDetails() {
         val svc = getSelectedService() ?: return
         val profile = KubernetesSshSettings.getInstance(project).state.getActiveProfile()
-        val dialog = ResourceYamlDialog(
+        ResourceYamlEditor.open(
             project,
             profile,
             "service",
@@ -2904,20 +3010,20 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
         ) {
             loadResources(ResourceType.SERVICES, svc.namespace)
         }
-        dialog.show()
     }
 
     private fun showSelectedConfigMapDetails() {
         val cm = getSelectedConfigMap() ?: return
+        val dialog = ConfigMapDetailsDialog(project, cm)
+        dialog.show()
+    }
+
+    private fun openSelectedConfigMapYaml() {
+        val cm = getSelectedConfigMap() ?: return
         val profile = KubernetesSshSettings.getInstance(project).state.getActiveProfile()
-        val dialog = ConfigMapDetailsDialog(
-            project,
-            profile,
-            cm
-        ) {
+        ResourceYamlEditor.open(project, profile, "configmap", cm.namespace, cm.name) {
             loadResources(ResourceType.CONFIG_MAPS, cm.namespace)
         }
-        dialog.show()
     }
 
     private fun restartDeploymentRollout(dep: DeploymentInfo) {
@@ -2963,10 +3069,23 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
             val selected = namespaceComboBox.selectedItem as? String
             if (!selected.isNullOrBlank() && selected != "All Namespaces") selected else "default"
         }
-        val dialog = EditDeploymentDialog(project, targetNs, deploymentName) {
-            val currentNs = namespaceComboBox.selectedItem as? String ?: "default"
-            val currentType = resourceComboBox.selectedItem as? ResourceType ?: ResourceType.PODS
-            loadResources(currentType, currentNs)
+        if (deploymentName.isNullOrBlank()) {
+            Messages.showWarningDialog(
+                project,
+                "The selected resource is not associated with a deployment.",
+                "Deployment Not Found"
+            )
+            return
+        }
+        val profile = KubernetesSshSettings.getInstance(project).state.getActiveProfile()
+        ResourceYamlEditor.open(project, profile, "deployment", targetNs, deploymentName) {
+            loadResources(ResourceType.DEPLOYMENTS, targetNs)
+        }
+    }
+
+    private fun openDeploymentOperationsDialog(deploymentName: String, namespace: String) {
+        val dialog = EditDeploymentDialog(project, namespace, deploymentName) {
+            loadResources(ResourceType.DEPLOYMENTS, namespace)
         }
         dialog.show()
     }
@@ -2976,4 +3095,25 @@ class KubernetesToolWindowPanel(private val project: Project) : JPanel(BorderLay
         refreshTimer?.stop()
         refreshTimer = null
     }
+}
+
+internal fun executeResourceDeletion(deleteAction: () -> CommandResult): CommandResult {
+    return try {
+        deleteAction()
+    } catch (e: Exception) {
+        CommandResult(-1, "", e.message ?: "Unexpected error while deleting the resource.")
+    }
+}
+
+internal fun installResourceDeleteKeyBinding(table: JComponent, deleteAction: () -> Unit) {
+    val actionKey = "kubernetes.deleteSelectedResource"
+    table.getInputMap(JComponent.WHEN_FOCUSED).put(
+        KeyStroke.getKeyStroke(KeyEvent.VK_DELETE, 0),
+        actionKey
+    )
+    table.actionMap.put(actionKey, object : AbstractAction() {
+        override fun actionPerformed(e: ActionEvent) {
+            deleteAction()
+        }
+    })
 }

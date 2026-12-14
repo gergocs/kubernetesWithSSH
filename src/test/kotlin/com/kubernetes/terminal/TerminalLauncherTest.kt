@@ -4,10 +4,45 @@ import com.kubernetes.model.AuthType
 import com.kubernetes.model.PodInfo
 import com.kubernetes.model.SshProfile
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TerminalLauncherTest {
+
+    @Test
+    fun testBuildKubectlExecCommandUsesArgumentsWithoutExposingPassword() {
+        val profile = SshProfile(
+            password = "stored-secret",
+            kubectlPath = "/opt/kubectl",
+            defaultNamespace = "default"
+        )
+
+        val command = TerminalLauncher.buildKubectlExecCommand(
+            profile = profile,
+            namespace = "production",
+            podName = "api-service",
+            container = "application",
+            shell = "/bin/sh"
+        )
+
+        assertEquals("& '/opt/kubectl' exec -it -n 'production' 'api-service' -c 'application' -- '/bin/sh'", command)
+        assertFalse(command.contains(profile.password))
+    }
+
+    @Test
+    fun testBuildKubectlExecCommandEscapesShellArguments() {
+        val profile = SshProfile(kubectlPath = "kubectl")
+
+        val command = TerminalLauncher.buildKubectlExecCommand(
+            profile = profile,
+            namespace = "team's namespace",
+            podName = "api pod",
+            shell = "/bin/sh"
+        )
+
+        assertEquals("& 'kubectl' exec -it -n 'team''s namespace' 'api pod' -- '/bin/sh'", command)
+    }
 
     @Test
     fun testBuildSshCommandDefault() {

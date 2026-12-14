@@ -17,6 +17,7 @@ import com.intellij.util.ui.JBUI
 import com.kubernetes.model.AuthType
 import com.kubernetes.model.SshProfile
 import com.kubernetes.ssh.KubernetesSshClient
+import com.kubernetes.ssh.SshSessionPool
 import java.awt.BorderLayout
 import java.awt.FlowLayout
 import javax.swing.ButtonGroup
@@ -339,6 +340,9 @@ class KubernetesSshConfigurable(private val project: Project) : Configurable {
     override fun apply() {
         saveCurrentFieldsToProfile()
         val state = KubernetesSshSettings.getInstance(project).state
+        val updatedProfiles = workingProfiles.associateBy { it.id }
+        state.profiles.filter { existing -> updatedProfiles[existing.id] != existing }
+            .forEach(SshSessionPool::invalidateProfile)
         state.profiles.clear()
         state.profiles.addAll(workingProfiles.map { it.copy() })
         state.activeProfileId = selectedProfile?.id ?: state.profiles.firstOrNull()?.id ?: ""

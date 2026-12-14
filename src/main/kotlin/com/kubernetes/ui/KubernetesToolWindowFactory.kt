@@ -69,6 +69,11 @@ class KubernetesToolWindowFactory : ToolWindowFactory {
             tailLogsPanel.tailMultiplePods(profile, namespace, pods, container, follow, tailLines, timestamps, previous)
         }
 
+        podsPanel.onNavigateToTailLogFiles = { profile, pod ->
+            tabs.select(tailLogsTab, true)
+            tailLogsPanel.promptAndTailLogFiles(profile, pod)
+        }
+
         dockerImagesPanel.onNavigateToConsole = { command ->
             tabs.select(kubectlTab, true)
             kubectlPanel.executeCommand(command)

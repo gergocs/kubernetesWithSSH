@@ -38,33 +38,31 @@ class KubernetesSshClient(private val settings: SshProfile) {
             return ConnectionTestResult(false, "SSH Username is not configured", "Please enter a valid username in settings.")
         }
 
-        var session: Session? = null
         return try {
-            session = createSession()
-            session.connect(settings.connectionTimeoutSeconds * 1000)
-
-            // Test if kubectl exists on remote machine (execute clean command without shell-specific operators like '||')
-            var kubectlCheck = executeCommand(session, "${settings.kubectlPath} version --client")
-            if (!kubectlCheck.isSuccess && kubectlCheck.output.isBlank()) {
-                // Fallback to basic 'kubectl version'
-                val fallback = executeCommand(session, "${settings.kubectlPath} version")
-                if (fallback.isSuccess || fallback.output.isNotBlank()) {
-                    kubectlCheck = fallback
+            withSession { session ->
+                // Test if kubectl exists on remote machine (execute clean command without shell-specific operators like '||')
+                var kubectlCheck = executeCommand(session, "${settings.kubectlPath} version --client")
+                if (!kubectlCheck.isSuccess && kubectlCheck.output.isBlank()) {
+                    // Fallback to basic 'kubectl version'
+                    val fallback = executeCommand(session, "${settings.kubectlPath} version")
+                    if (fallback.isSuccess || fallback.output.isNotBlank()) {
+                        kubectlCheck = fallback
+                    }
                 }
-            }
 
-            if (!kubectlCheck.isSuccess && kubectlCheck.output.isBlank()) {
-                ConnectionTestResult(
-                    success = false,
-                    message = "Connected to SSH, but '${settings.kubectlPath}' command was not found or failed.",
-                    details = "Exit code: ${kubectlCheck.exitCode}\nOutput: ${kubectlCheck.output}\nError: ${kubectlCheck.error}"
-                )
-            } else {
-                ConnectionTestResult(
-                    success = true,
-                    message = "SSH Connection & kubectl verification successful!",
-                    details = "Host: ${settings.host}:${settings.port}\nKubectl output:\n${(kubectlCheck.output.ifBlank { kubectlCheck.error }).trim()}"
-                )
+                if (!kubectlCheck.isSuccess && kubectlCheck.output.isBlank()) {
+                    ConnectionTestResult(
+                        success = false,
+                        message = "Connected to SSH, but '${settings.kubectlPath}' command was not found or failed.",
+                        details = "Exit code: ${kubectlCheck.exitCode}\nOutput: ${kubectlCheck.output}\nError: ${kubectlCheck.error}"
+                    )
+                } else {
+                    ConnectionTestResult(
+                        success = true,
+                        message = "SSH Connection & kubectl verification successful!",
+                        details = "Host: ${settings.host}:${settings.port}\nKubectl output:\n${(kubectlCheck.output.ifBlank { kubectlCheck.error }).trim()}"
+                    )
+                }
             }
         } catch (e: Exception) {
             ConnectionTestResult(
@@ -72,8 +70,6 @@ class KubernetesSshClient(private val settings: SshProfile) {
                 message = "Failed to connect to SSH server: ${e.message}",
                 details = e.stackTraceToString()
             )
-        } finally {
-            session?.disconnect()
         }
     }
 
@@ -122,7 +118,7 @@ class KubernetesSshClient(private val settings: SshProfile) {
         }
     }
 
-    fun getPodLogs(namespace: String, podName: String, tailLines: Int = 200): CommandResult {
+    fun getPodLogs(namespace: String, podName: String, tailLines: Int = -1): CommandResult {
         val targetNs = if (namespace.isBlank()) settings.defaultNamespace.ifBlank { "default" } else namespace
         val command = "${settings.kubectlPath} logs $podName -n $targetNs --tail=$tailLines"
 
@@ -587,6 +583,22 @@ class KubernetesSshClient(private val settings: SshProfile) {
         }
     }
 
+    fun replaceResourceYaml(
+        namespace: String,
+        yamlContent: String,
+        dryRun: Boolean = false,
+        saveConfig: Boolean = KubernetesYamlSanitizer.hasLastAppliedAnnotation(yamlContent)
+    ): CommandResult {
+        val targetNs = if (namespace.isBlank()) settings.defaultNamespace.ifBlank { "default" } else namespace
+        val saveConfigFlag = if (saveConfig) " --save-config" else ""
+        val dryRunFlag = if (dryRun) " --dry-run=server" else ""
+        val command = "${settings.kubectlPath} replace -f - -n $targetNs$saveConfigFlag$dryRunFlag"
+        val inputBytes = yamlContent.toByteArray(Charsets.UTF_8)
+        return withSession { session ->
+            executeCommand(session, command, inputBytes)
+        }
+    }
+
     fun resolveKubectlCommand(rawCommand: String, namespace: String? = null, autoNamespace: Boolean = false): String {
         val trimmed = rawCommand.trim()
         if (trimmed.isBlank()) return settings.kubectlPath
@@ -763,20 +775,23 @@ class KubernetesSshClient(private val settings: SshProfile) {
             throw IllegalStateException("SSH Username is not configured. Please open Plugin Settings.")
         }
 
-        // Return block evaluation; individual executeCommand calls will use the connection pool
-        val dummySession = SshSessionPool.createNewSession(settings)
-        return block(dummySession)
+        return SshSessionPool.withSession(settings, block)
     }
 
     fun createSession(): Session {
-        return SshSessionPool.createNewSession(settings)
+        return SshSessionPool.withSession(settings) { it }
     }
 
     private fun executeCommand(session: Session, command: String, inputBytes: ByteArray? = null): CommandResult {
-        return if (session.isConnected) {
-            SshSessionPool.runCommandOnSession(session, command, settings.connectionTimeoutSeconds, inputBytes)
-        } else {
-            SshSessionPool.execute(settings, command, inputBytes)
+        return try {
+            if (session.isConnected) {
+                SshSessionPool.runCommandOnSession(session, command, settings.connectionTimeoutSeconds, inputBytes)
+            } else {
+                SshSessionPool.execute(settings, command, inputBytes)
+            }
+        } catch (e: Exception) {
+            SshSessionPool.invalidateSession(settings, session)
+            throw e
         }
     }
 }

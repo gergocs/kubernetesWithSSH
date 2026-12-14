@@ -8,8 +8,6 @@ import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.Messages
 import com.intellij.ui.components.JBLabel
-import com.intellij.ui.components.JBScrollPane
-import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.JBUI
 import com.kubernetes.cache.KubernetesDataCache
@@ -21,11 +19,8 @@ import com.kubernetes.ssh.KubernetesSshClient
 import java.awt.BorderLayout
 import java.awt.Dimension
 import java.awt.FlowLayout
-import java.awt.Font
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
-import java.awt.Toolkit
-import java.awt.datatransfer.StringSelection
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.Action
 import javax.swing.JButton
@@ -40,7 +35,7 @@ class EditDeploymentDialog(
     private val namespace: String,
     private val initialDeploymentName: String? = null,
     private val onDeploymentUpdated: (() -> Unit)? = null
-) : DialogWrapper(project, true) {
+) : DialogWrapper(project, true, DialogWrapper.IdeModalityType.MODELESS) {
 
     private val deploymentComboBox = ComboBox<String>()
     private val replicasSpinner = JSpinner(SpinnerNumberModel(1, 0, 1000, 1))
@@ -53,11 +48,7 @@ class EditDeploymentDialog(
     private val restartRolloutButton = JButton("Restart Rollout", AllIcons.Actions.Restart)
     private val rolloutStatusButton = JButton("Rollout Status", AllIcons.Actions.CheckOut)
 
-    private val yamlTextArea = JBTextArea().apply {
-        font = Font(Font.MONOSPACED, Font.PLAIN, 12)
-        tabSize = 2
-        isEditable = true
-    }
+    private val openYamlButton = JButton("Open YAML in IntelliJ Editor", AllIcons.FileTypes.Yaml)
 
     private val statusLabel = JBLabel("Loading deployment details...")
     private val isBusy = AtomicBoolean(false)
@@ -66,18 +57,14 @@ class EditDeploymentDialog(
     private var isUpdatingCombo = false
 
     init {
-        title = if (!initialDeploymentName.isNullOrBlank()) {
-            "Edit Deployment: $initialDeploymentName ($namespace)"
-        } else {
-            "Edit Deployment ($namespace)"
-        }
+        title = "Deployment Operations ($namespace)"
         init()
         loadDeploymentsAndSelect(initialDeploymentName)
     }
 
     override fun createCenterPanel(): JComponent {
         val mainPanel = JPanel(BorderLayout(0, 8))
-        mainPanel.preferredSize = Dimension(880, 620)
+        mainPanel.preferredSize = Dimension(880, 240)
         mainPanel.border = JBUI.Borders.empty(4)
 
         // Top Control Area
@@ -98,7 +85,7 @@ class EditDeploymentDialog(
                 if (!isUpdatingCombo) {
                     val selected = deploymentComboBox.selectedItem as? String
                     if (!selected.isNullOrBlank()) {
-                        loadDeploymentYaml(selected)
+                        updateQuickControls(selected)
                     }
                 }
             }
@@ -165,48 +152,18 @@ class EditDeploymentDialog(
 
         mainPanel.add(topControlsPanel, BorderLayout.NORTH)
 
-        // Center Area: Editor with toolbar
-        val editorPanel = JPanel(BorderLayout(0, 4))
-        val editorToolbar = JPanel(FlowLayout(FlowLayout.LEFT, 6, 2)).apply {
-            add(JBLabel("Deployment YAML Manifest (Edit and Apply):"))
-
-            val reloadYamlBtn = JButton("Reload YAML", AllIcons.Actions.Refresh).apply {
-                toolTipText = "Discard changes and reload latest YAML from cluster"
-                addActionListener {
-                    val selected = deploymentComboBox.selectedItem as? String
-                    if (!selected.isNullOrBlank()) {
-                        loadDeploymentYaml(selected)
-                    }
+        val yamlPanel = JPanel(BorderLayout(8, 0)).apply {
+            add(JBLabel("Review and edit the deployment manifest in the IntelliJ editor."), BorderLayout.CENTER)
+            openYamlButton.addActionListener {
+                val selected = deploymentComboBox.selectedItem as? String ?: return@addActionListener
+                val profile = KubernetesSshSettings.getInstance(project).state.getActiveProfile()
+                ResourceYamlEditor.open(project, profile, "deployment", namespace, selected) {
+                    onDeploymentUpdated?.invoke()
                 }
             }
-            add(reloadYamlBtn)
-
-            val dryRunBtn = JButton("Dry-Run Validate", AllIcons.Actions.Checked).apply {
-                toolTipText = "Validate YAML syntax and schema against Kubernetes cluster without applying"
-                addActionListener {
-                    dryRunValidateYaml()
-                }
-            }
-            add(dryRunBtn)
-
-            val copyBtn = JButton("Copy YAML", AllIcons.Actions.Copy).apply {
-                toolTipText = "Copy entire YAML manifest to clipboard"
-                addActionListener {
-                    val text = yamlTextArea.text
-                    if (text.isNotBlank()) {
-                        Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(text), null)
-                        statusLabel.text = "YAML copied to clipboard."
-                    }
-                }
-            }
-            add(copyBtn)
+            add(openYamlButton, BorderLayout.EAST)
         }
-        editorPanel.add(editorToolbar, BorderLayout.NORTH)
-
-        val scrollPane = JBScrollPane(yamlTextArea)
-        editorPanel.add(scrollPane, BorderLayout.CENTER)
-
-        mainPanel.add(editorPanel, BorderLayout.CENTER)
+        mainPanel.add(yamlPanel, BorderLayout.CENTER)
 
         // Bottom status panel
         val bottomPanel = JPanel(BorderLayout()).apply {
@@ -219,15 +176,7 @@ class EditDeploymentDialog(
     }
 
     override fun createActions(): Array<Action> {
-        val applyAction = object : DialogWrapperAction("Apply Changes") {
-            init {
-                putValue(Action.SMALL_ICON, AllIcons.Actions.Commit)
-            }
-            override fun doAction(e: java.awt.event.ActionEvent?) {
-                applyEditedYaml()
-            }
-        }
-        return arrayOf(applyAction, cancelAction)
+        return arrayOf(cancelAction)
     }
 
     private fun runOnEdt(action: () -> Unit) {
@@ -271,7 +220,7 @@ class EditDeploymentDialog(
             isUpdatingCombo = false
 
             if (targetName != null) {
-                loadDeploymentYaml(targetName)
+                updateQuickControls(targetName)
             }
             return
         }
@@ -311,10 +260,9 @@ class EditDeploymentDialog(
                     isBusy.set(false)
 
                     if (targetName != null) {
-                        loadDeploymentYaml(targetName)
+                        updateQuickControls(targetName)
                     } else {
                         statusLabel.text = "No deployments found in namespace '$namespace'."
-                        yamlTextArea.text = "# No deployments found in namespace '$namespace'."
                     }
                 }
             } catch (e: Exception) {
@@ -327,103 +275,25 @@ class EditDeploymentDialog(
                         deploymentComboBox.addItem(toSelect)
                         deploymentComboBox.selectedItem = toSelect
                         isUpdatingCombo = false
-                        loadDeploymentYaml(toSelect)
+                        updateQuickControls(toSelect)
                     }
                 }
             }
         }
     }
 
-    private fun loadDeploymentYaml(deploymentName: String) {
+    private fun updateQuickControls(deploymentName: String) {
         if (deploymentName.isBlank()) return
-        val profile = KubernetesSshSettings.getInstance(project).state.getActiveProfile()
-
-        title = "Edit Deployment: $deploymentName ($namespace)"
-        val cachedYaml = KubernetesDataCache.getYaml(profile.id, namespace, "deployment", deploymentName)
-        if (cachedYaml != null) {
-            yamlTextArea.text = cachedYaml
-            yamlTextArea.caretPosition = 0
-            updateQuickControlsFromYaml(deploymentName, cachedYaml)
-            statusLabel.text = "Loaded deployment '$deploymentName' from cache."
-            return
+        title = "Deployment Operations: $deploymentName ($namespace)"
+        val deployment = availableDeployments.find { it.name == deploymentName }
+        replicasSpinner.value = deployment?.replicas ?: 1
+        containerComboBox.removeAllItems()
+        imageTextField.text = ""
+        if (deployment != null) {
+            deployment.containers.forEach { containerComboBox.addItem(it) }
+            imageTextField.text = deployment.images.firstOrNull().orEmpty()
         }
-
-        if (!isBusy.compareAndSet(false, true)) return
-
-        statusLabel.text = "Loading YAML for deployment '$deploymentName'..."
-        val client = KubernetesSshClient(profile)
-
-        ApplicationManager.getApplication().executeOnPooledThread {
-            try {
-                val result = client.getDeploymentYaml(namespace, deploymentName)
-                runOnEdt {
-                    isBusy.set(false)
-                    if (result.isSuccess && result.output.isNotBlank()) {
-                        KubernetesDataCache.putYaml(profile.id, namespace, "deployment", deploymentName, result.output)
-                        yamlTextArea.text = result.output
-                        yamlTextArea.caretPosition = 0
-                        updateQuickControlsFromYaml(deploymentName, result.output)
-                        statusLabel.text = "Loaded deployment '$deploymentName' successfully."
-                    } else {
-                        val errorMsg = result.error.ifBlank { result.output }
-                        statusLabel.text = "Failed to load deployment: $errorMsg"
-                        yamlTextArea.text = "# Error loading deployment $deploymentName:\n# $errorMsg"
-                    }
-                }
-            } catch (e: Exception) {
-                runOnEdt {
-                    val msg = e.message ?: "Unknown error"
-                    isBusy.set(false)
-                    statusLabel.text = "Error: $msg"
-                    yamlTextArea.text = "# Error loading deployment $deploymentName:\n# $msg"
-                }
-            }
-        }
-    }
-
-    private fun updateQuickControlsFromYaml(deploymentName: String, yamlText: String) {
-        val depInfo = availableDeployments.find { it.name == deploymentName }
-        if (depInfo != null) {
-            replicasSpinner.value = depInfo.replicas
-            containerComboBox.removeAllItems()
-            for (c in depInfo.containers) {
-                containerComboBox.addItem(c)
-            }
-            if (depInfo.images.isNotEmpty()) {
-                imageTextField.text = depInfo.images.first()
-            }
-        } else {
-            // Parse quick info from YAML/JSON if available
-            containerComboBox.removeAllItems()
-            val containers = mutableListOf<String>()
-            val images = mutableListOf<String>()
-
-            // Extract container names and images simply from lines
-            val lines = yamlText.lines()
-            var inContainers = false
-            for (line in lines) {
-                val trimmed = line.trim()
-                if (trimmed.startsWith("replicas:") && !inContainers) {
-                    val count = trimmed.substringAfter("replicas:").trim().toIntOrNull()
-                    if (count != null) replicasSpinner.value = count
-                }
-                if (trimmed == "containers:") {
-                    inContainers = true
-                }
-                if (inContainers && trimmed.startsWith("- name:")) {
-                    containers.add(trimmed.substringAfter("- name:").trim().removeSurrounding("\"").removeSurrounding("'"))
-                }
-                if (inContainers && trimmed.startsWith("image:")) {
-                    images.add(trimmed.substringAfter("image:").trim().removeSurrounding("\"").removeSurrounding("'"))
-                }
-            }
-            for (c in containers) {
-                containerComboBox.addItem(c)
-            }
-            if (images.isNotEmpty()) {
-                imageTextField.text = images.first()
-            }
-        }
+        statusLabel.text = "Selected deployment '$deploymentName'."
     }
 
     private fun scaleSelectedDeployment() {
@@ -450,7 +320,7 @@ class EditDeploymentDialog(
                         KubernetesDataCache.invalidateResourceType(profile.id, namespace, ResourceType.DEPLOYMENTS)
                         KubernetesDataCache.invalidateResourceType(profile.id, namespace, ResourceType.PODS)
                         onDeploymentUpdated?.invoke()
-                        loadDeploymentYaml(deploymentName)
+                        updateQuickControls(deploymentName)
                     } else {
                         val errorMsg = result.error.ifBlank { result.output }
                         statusLabel.text = "Failed to scale deployment: $errorMsg"
@@ -535,7 +405,7 @@ class EditDeploymentDialog(
                             KubernetesDataCache.invalidateResourceType(profile.id, namespace, ResourceType.PODS)
                             KubernetesDataCache.invalidateDockerImages(profile.id)
                             onDeploymentUpdated?.invoke()
-                            loadDeploymentYaml(deploymentName)
+                            updateQuickControls(deploymentName)
                         } else {
                             val errorMsg = deployResult.error.ifBlank { deployResult.output }
                             statusLabel.text = "Failed to update image: $errorMsg"
@@ -569,7 +439,7 @@ class EditDeploymentDialog(
                             KubernetesDataCache.invalidateResourceType(profile.id, namespace, ResourceType.DEPLOYMENTS)
                             KubernetesDataCache.invalidateResourceType(profile.id, namespace, ResourceType.PODS)
                             onDeploymentUpdated?.invoke()
-                            loadDeploymentYaml(deploymentName)
+                            updateQuickControls(deploymentName)
                         } else {
                             val errorMsg = result.error.ifBlank { result.output }
                             statusLabel.text = "Failed to update image: $errorMsg"
@@ -716,105 +586,4 @@ class EditDeploymentDialog(
         }
     }
 
-    private fun dryRunValidateYaml() {
-        val yamlText = yamlTextArea.text
-        if (yamlText.isBlank()) {
-            Messages.showWarningDialog(project, "YAML manifest cannot be empty.", "Validation")
-            return
-        }
-
-        if (!isBusy.compareAndSet(false, true)) return
-        val profile = KubernetesSshSettings.getInstance(project).state.getActiveProfile()
-        statusLabel.text = "Validating YAML manifest with cluster (server dry-run)..."
-        val client = KubernetesSshClient(profile)
-
-        ApplicationManager.getApplication().executeOnPooledThread {
-            try {
-                val result = client.applyDeploymentYaml(namespace, yamlText, dryRun = true)
-                runOnEdt {
-                    isBusy.set(false)
-                    if (result.isSuccess) {
-                        statusLabel.text = "✓ Dry-run validation passed successfully!"
-                        Messages.showInfoMessage(
-                            project,
-                            "YAML manifest is valid and can be applied without errors.\n\n${result.output.trim()}",
-                            "Dry-Run Validation Succeeded"
-                        )
-                    } else {
-                        val errorMsg = result.error.ifBlank { result.output }
-                        statusLabel.text = "✗ Dry-run validation failed: $errorMsg"
-                        Messages.showErrorDialog(
-                            project,
-                            "Dry-run validation reported errors:\n\n$errorMsg",
-                            "Dry-Run Validation Failed"
-                        )
-                    }
-                }
-            } catch (e: Exception) {
-                runOnEdt {
-                    isBusy.set(false)
-                    statusLabel.text = "Error: ${e.message}"
-                    Messages.showErrorDialog(project, "Error: ${e.message}", "Validation Error")
-                }
-            }
-        }
-    }
-
-    private fun applyEditedYaml() {
-        val yamlText = yamlTextArea.text
-        if (yamlText.isBlank()) {
-            Messages.showWarningDialog(project, "YAML manifest cannot be empty.", "Apply Changes")
-            return
-        }
-
-        val deploymentName = deploymentComboBox.selectedItem as? String ?: "deployment"
-        val confirm = Messages.showYesNoDialog(
-            project,
-            "Apply the modified YAML manifest for '$deploymentName' in namespace '$namespace' to the remote Kubernetes cluster?",
-            "Confirm Apply Changes",
-            Messages.getQuestionIcon()
-        )
-        if (confirm != Messages.YES) return
-
-        if (!isBusy.compareAndSet(false, true)) return
-        val profile = KubernetesSshSettings.getInstance(project).state.getActiveProfile()
-        statusLabel.text = "Applying YAML manifest to cluster..."
-        val client = KubernetesSshClient(profile)
-
-        ApplicationManager.getApplication().executeOnPooledThread {
-            try {
-                val result = client.applyDeploymentYaml(namespace, yamlText, dryRun = false)
-                runOnEdt {
-                    isBusy.set(false)
-                    if (result.isSuccess) {
-                        statusLabel.text = "✓ Deployment applied successfully!"
-                        KubernetesDataCache.putYaml(profile.id, namespace, "deployment", deploymentName, yamlText)
-                        KubernetesDataCache.invalidateResourceType(profile.id, namespace, ResourceType.DEPLOYMENTS)
-                        KubernetesDataCache.invalidateResourceType(profile.id, namespace, ResourceType.PODS)
-                        Messages.showInfoMessage(
-                            project,
-                            "Deployment applied successfully:\n\n${result.output.trim()}",
-                            "Deployment Applied"
-                        )
-                        onDeploymentUpdated?.invoke()
-                        close(OK_EXIT_CODE)
-                    } else {
-                        val errorMsg = result.error.ifBlank { result.output }
-                        statusLabel.text = "✗ Failed to apply deployment: $errorMsg"
-                        Messages.showErrorDialog(
-                            project,
-                            "Failed to apply deployment manifest:\n\n$errorMsg",
-                            "Apply Error"
-                        )
-                    }
-                }
-            } catch (e: Exception) {
-                runOnEdt {
-                    isBusy.set(false)
-                    statusLabel.text = "Error: ${e.message}"
-                    Messages.showErrorDialog(project, "Error applying deployment: ${e.message}", "Apply Error")
-                }
-            }
-        }
-    }
 }

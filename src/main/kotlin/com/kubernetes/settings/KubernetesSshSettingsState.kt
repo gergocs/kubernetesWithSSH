@@ -1,6 +1,7 @@
 package com.kubernetes.settings
 
 import com.kubernetes.model.AuthType
+import com.kubernetes.model.PodLogFileTarget
 import com.kubernetes.model.SshProfile
 
 data class KubernetesSshSettingsState(
@@ -17,8 +18,37 @@ data class KubernetesSshSettingsState(
     var kubectlPath: String = "kubectl",
     var dockerPath: String = "docker",
     var connectionTimeoutSeconds: Int = 10,
-    var defaultNamespace: String = "default"
+    var defaultNamespace: String = "default",
+    var podLogFileTargets: MutableList<PodLogFileTarget> = mutableListOf()
 ) {
+    fun findLogFileTarget(profileId: String, ns: String, workload: String): PodLogFileTarget? =
+        podLogFileTargets.find {
+            it.profileId == profileId && it.namespace == ns && it.workload == workload
+        }
+
+    fun saveLogFileTarget(
+        profileId: String,
+        ns: String,
+        workload: String,
+        container: String,
+        files: List<String>
+    ) {
+        podLogFileTargets.removeAll {
+            it.profileId == profileId && it.namespace == ns && it.workload == workload
+        }
+        if (files.isNotEmpty()) {
+            podLogFileTargets.add(
+                PodLogFileTarget(
+                    profileId = profileId,
+                    namespace = ns,
+                    workload = workload,
+                    container = container,
+                    files = files.toMutableList()
+                )
+            )
+        }
+    }
+
     fun getActiveProfile(): SshProfile {
         ensureProfilesInitialized()
         return profiles.find { it.id == activeProfileId } ?: profiles.first()
